@@ -193,6 +193,9 @@ const LOG_CAP = 200; // 기록은 최근 200줄만 남깁니다 (공유 링크�
    보여야 하지만, 지워진 열·사람을 되살리는 일은 역분개(그 줄의 변화량만 반대로)로는 안 됩니다.
    되살리기는 되돌리기 배너의 몫입니다 */
 const NO_UNDO = new Set(["col-del", "row-del", "extra-edit"]);
+/* [취소]가 되는 줄 — 취소 줄과 자수 취소 줄은 그 자체가 취소라 다시 취소하지 않습니다 (자수 취소는 2026-12-30 부터) */
+const canUndo = (en) =>
+  !en.cancelled && en.kind !== "cancel" && !NO_UNDO.has(en.kind) && !(en.kind === "confess" && en.n < 0);
 /* 판 전체에서 빠진 것이라 '그래서 얼마'가 한 사람의 총액이 아닙니다 */
 const NO_AFTER = new Set(["col-del", "row-del"]);
 /* 방송에 실어 보내는 연출거리 개수 — 이보다 오래된 건 이미 흘러간 것으로 봅니다 */
@@ -819,6 +822,37 @@ const cellGold = (row, colId, priceG) =>
   row.sums && row.sums[colId] != null
     ? Math.round(row.sums[colId])
     : Math.round(num(row.counts[colId]) * priceG);
+
+/* 누름·자수 한 줄이 지금 칸에서 차지하는 금액 (고침 2026-12-30) — 적을 때의 금액(delta)은 그대로 두고, 그 뒤에
+   단가를 '지금까지 센 것도'로 고쳤으면 고친 단가로 셉니다. 취소는 이 금액만큼 뺍니다.
+   (버그) 적을 때 금액을 빼서 1만 두 번을 3만으로 고치고 하나를 취소하면 3만이 아니라 5만이 남았습니다.
+   단가 줄은 늘 그 앞 누름보다 나중 줄이라, 누름이 200줄 안에 있으면 단가 줄도 안에 있습니다 */
+const entryGold = (log, en) => {
+  if ((en.kind !== "press" && en.kind !== "confess") || !en.n) return en.delta;
+  for (let i = log.length - 1; i >= 0; i--) {
+    const e = log[i];
+    if (e.id === en.id) break;
+    if (e.kind === "price" && e.colId === en.colId && e.mode === "retro") return Math.round(e.to * en.n);
+  }
+  return en.delta;
+};
+/* 그 칸에서 아직 살아 있는 마지막 누름(자수 포함) — 우클릭이 취소할 줄입니다.
+   refId 없는 자수 취소는 원래 줄에 취소선을 긋지 않던 때(2026-12-30 전)의 줄이라, 여기서 하나씩 짝을 지어 건너뜁니다 */
+const lastPressOf = (log, rowId, colId) => {
+  let undone = 0;
+  for (let i = log.length - 1; i >= 0; i--) {
+    const e = log[i];
+    if ((e.kind !== "press" && e.kind !== "confess") || e.rowId !== rowId || e.colId !== colId || e.cancelled) continue;
+    if (e.n < 0) {
+      if (!e.refId) undone++;
+    } else if (e.n > 0) {
+      if (!undone) return e;
+      undone--;
+    }
+  }
+  return null;
+};
+const capLog = (list) => (list.length > LOG_CAP ? list.slice(list.length - LOG_CAP) : list);
 
 /* 감면 규칙 — 빼기 면과 음수 기타는 "지금 벌금까지만" 깎습니다. 벌금표는 장부지
    지갑이 아니라서 0 밑으로는 안 내려가고, 깎고 남은 몫은 이월 없이 사라집니다.
@@ -5093,7 +5127,10 @@ export default function GoldSettlement() {
 
   /* ---------- 자수 반영 (방장) ----------
      파티원이 누른 것을 방장 앱이 장부에 적습니다 — pressCell 과 같은 계산이고,
-     기록만 kind:"confess" 로 남아 화면에 "자수"로 읽힙니다. 취소(역분개)는 그대로 됩니다. */
+     기록만 kind:"confess" 로 남아 화면에 "자수"로 읽힙니다. 취소(역분개)는 그대로 됩니다.
+     되돌리기(-1)는 본인이 올린 자수 한 건을 지웁니다 (고침 2026-12-30) — 방장의 취소처럼 원래 줄에 취소선을 긋습니다.
+     (버그) 원래 줄을 그대로 둬서 방장의 우클릭·[취소]가 같은 건을 한 번 더 뺐고, 방장이 이미 취소한 자수를
+     되돌리면 방장이 누른 다른 건이 빠졌습니다 */
   const applyConfess = (rowId, colId, dir) => {
     const row = rows.find((x) => x.id === rowId);
     const col = cols.find((c) => c.id === colId);
@@ -5101,19 +5138,19 @@ export default function GoldSettlement() {
     const d = dir < 0 ? -1 : 1;
     const before = liveN(row, col.id);
     if (d > 0 ? before >= MAX_COUNT : before <= 0) return;
-    const priceG = Math.round(goldOf(col.price));
-    const lastPress =
-      d < 0
-        ? [...log].reverse().find(
-            (e) =>
-              (e.kind === "press" || e.kind === "confess") &&
-              e.rowId === row.id &&
-              e.colId === col.id &&
-              e.n > 0 &&
-              !e.cancelled
-          )
-        : null;
-    const gold = d > 0 ? priceG : -(lastPress ? lastPress.delta : priceG);
+    let gold = Math.round(goldOf(col.price));
+    let mine = null;
+    if (d < 0) {
+      /* 서버가 30초 안에 올린 만큼만 통과시키므로 본인이 되돌리지 않은 마지막 자수가 그 건입니다 */
+      mine = [...live.current.log]
+        .reverse()
+        .find((e) => e.kind === "confess" && e.rowId === row.id && e.colId === col.id && e.n > 0 && !e.undone);
+      if (!mine) return;
+      const gone = mine.cancelled; // 방장이 먼저 취소했으면 금액은 이미 빠졌습니다
+      markLog(mine.id, { cancelled: true, undone: true });
+      if (gone) return;
+      gold = -entryGold(live.current.log, mine);
+    }
     const after = liveTotal(row) + gold;
     live.current.n[row.id + ":" + col.id] = before + d;
     live.current.total[row.id] = after;
@@ -5133,6 +5170,7 @@ export default function GoldSettlement() {
     appendLog({
       id,
       kind: "confess",
+      ...(mine ? { refId: mine.id } : {}),
       rowId: row.id,
       colId: col.id,
       n: d,
@@ -7166,8 +7204,9 @@ export default function GoldSettlement() {
   };
   // +/− 버튼. 0이 되면 빈 칸으로 되돌려 놓습니다 (0을 적어두는 것과 같은 뜻이라)
   /* 횟수와 금액을 함께 움직입니다. gold 를 안 주면 지금 단가로 계산합니다. */
-  const bump = (id, colId, delta, gold) =>
-    readOnly ? undefined :
+  const bump = (id, colId, delta, gold) => {
+    if (readOnly) return;
+    if (gold != null) live.current.g[id + ":" + colId] = (live.current.g[id + ":" + colId] || 0) + gold;
     setRows((prev) =>
       prev.map((x) => {
         if (x.id !== id) return x;
@@ -7188,6 +7227,7 @@ export default function GoldSettlement() {
         };
       })
     );
+  };
   /* ---------- 룰렛 ----------
      한 판의 결과는 누르는 순간 다 정해 놓고, 화면은 그 순서를 보여 주기만 합니다.
      그래야 중간에 새로고침이 나도 결과가 흔들리지 않습니다.
@@ -7513,18 +7553,25 @@ export default function GoldSettlement() {
   const [rouletteCfg, setRouletteCfg] = useState(null);
 
   /* ---------- 기록(영수증) ---------- */
-  const appendLog = (entry) =>
-    setLog((prev) => {
-      const next = [...prev, { t: Date.now(), ...entry, id: entry.id || "L" + seq.current++ }];
-      return next.length > LOG_CAP ? next.slice(next.length - LOG_CAP) : next;
-    });
+  const putLog = (fn) => {
+    live.current.log = fn(live.current.log);
+    setLog(fn);
+  };
+  const appendLog = (entry) => {
+    const e = { t: Date.now(), ...entry, id: entry.id || "L" + seq.current++ };
+    putLog((prev) => capLog([...prev, e]));
+  };
+  const markLog = (id, patch) => putLog((prev) => prev.map((x) => (x.id === id ? { ...x, ...patch } : x)));
 
   /* 연타가 한 틱에 몰리면 rows 가 아직 안 갱신된 채로 다음 클릭이 들어옵니다.
-     기록의 누적액이 밀리지 않도록, 렌더 사이의 변화를 그림자 값으로 들고 갑니다. */
+     기록의 누적액이 밀리지 않도록, 렌더 사이의 변화를 그림자 값으로 들고 갑니다.
+     g 는 칸 금액의 렌더 뒤 변화량, log 는 방금 적은 줄까지 든 기록입니다 */
   const live = useRef(null);
-  live.current = { total: {}, n: {} };
+  live.current = { total: {}, n: {}, g: {}, log };
   const liveTotal = (row) => live.current.total[row.id] ?? itemGold(row);
   const liveN = (row, colId) => live.current.n[row.id + ":" + colId] ?? num(row.counts[colId]);
+  const liveCell = (row, col) =>
+    cellGold(row, col.id, Math.round(goldOf(col.price))) + (live.current.g[row.id + ":" + col.id] || 0);
 
   /* 카운터 셀의 ＋/−. 횟수를 움직이고 한 줄 남깁니다. 이름·항목은 나중에 지워져도
      읽히도록 그 시점 글자를 같이 적어 둡니다. 왼클릭은 +1 한 줄, 우클릭은 그 칸의 마지막 누름 취소(2026-09-26). */
@@ -7585,19 +7632,20 @@ export default function GoldSettlement() {
        그 줄에 취소선이 가고, 아직 방송에 안 나간 카드는 안 나갑니다. 감면은 우클릭에 없습니다 —
        봐주는 건 기타의 마이너스 금액입니다(횟수는 일어난 일, 기타는 판단). (폐기) 언제든 −1 줄을 적던 것 */
     if (dir < 0) {
-      const lastPress = [...log]
-        .reverse()
-        .find((e) => (e.kind === "press" || e.kind === "confess") && e.rowId === row.id && e.colId === col.id && e.n > 0 && !e.cancelled);
+      const lastPress = lastPressOf(live.current.log, row.id, col.id);
       if (lastPress) {
         cancelEntry(lastPress);
         return;
       }
-      /* 누름 줄이 기록에 없는 칸 — 200줄을 넘어 밀렸거나 기록 없이 이어 온 판. 그을 줄 없이 취소 한 줄만 적습니다 */
-      const after = liveTotal(row) - priceG;
+      /* 누름 줄이 기록에 없는 칸 — 200줄을 넘어 밀렸거나 기록 없이 이어 온 판. 그을 줄 없이 취소 한 줄만 적습니다.
+         건마다의 단가를 알 길이 없으니 남은 금액을 남은 횟수로 나눠 뺍니다 (고침 2026-12-30) — 단가가 섞였어도 다 취소하면 0 입니다.
+         (버그) 지금 단가를 빼서, 1만 두 번 뒤 이후분만 3만으로 바꾼 칸이 −1만이 됐습니다 */
+      const cutG = Math.round(liveCell(row, col) / before);
+      const after = liveTotal(row) - cutG;
       live.current.n[row.id + ":" + col.id] = before - 1;
       live.current.total[row.id] = after;
-      bump(row.id, col.id, -1, -priceG);
-      appendLog({ kind: "cancel", rowId: row.id, colId: col.id, delta: -priceG, name: seatName(row, rows.indexOf(row)), item: col.name, after });
+      bump(row.id, col.id, -1, -cutG);
+      appendLog({ kind: "cancel", rowId: row.id, colId: col.id, delta: -cutG, name: seatName(row, rows.indexOf(row)), item: col.name, after });
       return;
     }
     const after = liveTotal(row) + priceG;
@@ -7663,21 +7711,23 @@ export default function GoldSettlement() {
      (단가가 바뀌었거나 횟수를 이미 손댄 경우)은 기타로 보내 총액을 정확히 맞춥니다. */
   const cancelEntry = (en) => {
     if (readOnly) return;
-    if (en.cancelled || en.kind === "cancel") return;
+    if (!canUndo(en)) return;
+    /* 같은 줄이 한 틱에 두 번 눌려도 한 번만 */
+    if ((live.current.log.find((x) => x.id === en.id) || en).cancelled) return;
     const row = rows.find((x) => x.id === en.rowId);
     if (!row) return;
+    const delta = entryGold(live.current.log, en); // 단가를 소급해 고쳤으면 고친 금액
     let fromCounts = 0;
     if (en.colId && en.n) {
       const col = cols.find((c) => c.id === en.colId);
       if (col) {
-        const priceG = Math.round(goldOf(col.price));
         const avail = liveN(row, en.colId);
         const next = Math.min(MAX_COUNT, Math.max(0, avail - en.n));
         if (next !== avail) {
           live.current.n[row.id + ":" + en.colId] = next;
           const back = next - avail;
           // 그 줄이 넣었던 금액만큼만 되돌립니다 (한 번에 여러 회를 넣었어도 비율대로)
-          const goldBack = en.n ? Math.round((en.delta / en.n) * back) : back * priceG;
+          const goldBack = Math.round((delta / en.n) * back);
           bump(row.id, en.colId, back, goldBack);
           fromCounts = goldBack;
         }
@@ -7698,28 +7748,21 @@ export default function GoldSettlement() {
         fromExtra = -en.delta;
       }
     }
-    const rest = -en.delta - fromCounts - fromExtra;
+    const rest = -delta - fromCounts - fromExtra;
     if (rest)
       mergeExtra(en.rowId, en.kind === "extra-del" ? en.reason || "" : ADJUST_REASON, rest);
-    const after = liveTotal(row) - en.delta;
+    const after = liveTotal(row) - delta;
     live.current.total[row.id] = after;
-    setLog((prev) => {
-      const next = [
-        ...prev.map((x) => (x.id === en.id ? { ...x, cancelled: true } : x)),
-        {
-          id: "L" + seq.current++,
-          t: Date.now(),
-          kind: "cancel",
-          refId: en.id,
-          rowId: en.rowId,
-          colId: en.colId,
-          delta: -en.delta,
-          name: en.name,
-          item: en.item,
-          after,
-        },
-      ];
-      return next.length > LOG_CAP ? next.slice(next.length - LOG_CAP) : next;
+    markLog(en.id, { cancelled: true });
+    appendLog({
+      kind: "cancel",
+      refId: en.id,
+      rowId: en.rowId,
+      colId: en.colId,
+      delta: -delta,
+      name: en.name,
+      item: en.item,
+      after,
     });
   };
 
@@ -11657,10 +11700,8 @@ export default function GoldSettlement() {
                   {en.kind !== "price" && !NO_AFTER.has(en.kind) && (
                     <span className="gs-log-after">→ {man(en.after)}</span>
                   )}
-                  {en.kind !== "cancel" &&
-                    !NO_UNDO.has(en.kind) &&
+                  {canUndo(en) &&
                     !readOnly &&
-                    !en.cancelled &&
                     rows.some((x) => x.id === en.rowId) && (
                       <button className="gs-log-cancel" onClick={() => cancelEntry(en)}>
                         취소
